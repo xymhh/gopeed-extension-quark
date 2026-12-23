@@ -173,7 +173,7 @@ async function apiSaveFile(pwdId, stoken, fidList, fidTokenList) {
     const url = `${DRIVE_BASE_URL}/1/clouddrive/share/sharepage/save?pr=ucpro&fr=pc`;
     const res = await requestApi(url, 'POST', {
         fid_list: fidList, fid_token_list: fidTokenList,
-        to_pdir_fid: "0", pwd_id: pwdId, stoken, pdir_fid: "0", scene: "link"
+        to_pdir_fid: await getSaveFolderFid(), pwd_id: pwdId, stoken, pdir_fid: "0", scene: "link"
     });
     if (res.code !== 0) throw new Error(`转存失败 (代码:${res.code}): ${res.message}`);
     
@@ -230,10 +230,34 @@ async function apiGetDownloadLink(fids) {
     return allLinks;
 }
 
+
+let _saveFolderFid = null;
+async function getSaveFolderFid() {
+    if (_saveFolderFid) return _saveFolderFid;
+    const name = (gopeed.settings.save_folder || 'GopeedTemp').trim() || 'GopeedTemp';
+    try {
+        const list = await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/sort?pr=ucpro&fr=pc&pdir_fid=0&_page=1&_size=200&_fetch_total=1`, 'GET');
+        const found = (list.data?.list || []).find(f => f.dir && f.file_name === name);
+        if (found) { _saveFolderFid = found.fid; return _saveFolderFid; }
+        const res = await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file?pr=ucpro&fr=pc`, 'POST',
+            { pdir_fid: '0', file_name: name, dir_path: '', dir_init_lock: false });
+        _saveFolderFid = res.data?.fid || '0';
+    } catch (e) {
+        gopeed.logger.warn(`转存文件夹获取失败，回退根目录: ${e.message}`);
+        _saveFolderFid = '0';
+    }
+    return _saveFolderFid;
+}
+
 async function apiDeleteFile(fids) {
     const url = `${DRIVE_BASE_URL}/1/clouddrive/file/delete?pr=ucpro&fr=pc`;
     try {
         await requestApi(url, 'POST', { action_type: 2, filelist: fids, exclude_fids: [] });
+        try {
+            const rec = await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/recycle/list?pr=ucpro&fr=pc&_page=1&_size=200`, 'GET');
+            const ids = (rec.data?.list || []).filter(i => fids.includes(i.fid)).map(i => i.record_id);
+            if (ids.length) await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/recycle/remove?pr=ucpro&fr=pc`, 'POST', { record_list: ids, select_mode: 2 });
+        } catch (e) { gopeed.logger.warn(`回收站清理失败 (忽略): ${e.message}`); }
     } catch (e) {
         gopeed.logger.warn(`清理失败 (忽略): ${e.message}`);
     }
