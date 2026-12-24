@@ -1,6 +1,6 @@
 /**
  * Gopeed 夸克网盘解析扩展
- * @version 1.0.7
+ * @version 1.0.8
  * @author muyan556
  */
 
@@ -340,9 +340,10 @@ async function apiClearRecycle(fids) {
             for (const item of list) if (wanted.has(item.fid)) ids.push(item.record_id);
             if (list.length < 200) break;
         }
-        for (let i = 0; i < ids.length; i += 50) {
-            await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/recycle/remove?pr=ucpro&fr=pc`, 'POST', { record_list: ids.slice(i, i + 50), select_mode: 2 });
-        }
+        const chunks = [];
+        for (let i = 0; i < ids.length; i += 100) chunks.push(ids.slice(i, i + 100));
+        await mapLimit(chunks, 3, (chunk) =>
+            requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/recycle/remove?pr=ucpro&fr=pc`, 'POST', { record_list: chunk, select_mode: 2 }));
         if (ids.length) gopeed.logger.info(`[清理] 回收站已清 ${ids.length} 个文件`);
     } catch (e) {
         gopeed.logger.warn(`回收站清理失败 (忽略): ${e.message}`);
@@ -494,8 +495,78 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
 }
 
 // onResolve 事件
+//
+// 同一链接并发解析（手动预览+确认、或与其它调用方撞车）时，两次会
+// 转存同一批文件、互相删对方刚转存的文件，后到的一次拿不到直链报
+// “提取失败”。每次 onResolve 是独立 JS 实例，模块变量不共享，只能
+// 用 gopeed.storage 做跨实例锁 + 短时结果缓存：同链接只跑一次，
+// 其余等结果；3 分钟内重复解析直接复用（直链未过期）。
+function resolveCacheKey(url) {
+    let hash = 0;
+    for (let i = 0; i < url.length; i++) hash = ((hash << 5) - hash + url.charCodeAt(i)) | 0;
+    return `resolve_cache_${hash}`;
+}
+
+function readResolveCache(key) {
+    try {
+        const raw = gopeed.storage.get(key);
+        return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+        return null;
+    }
+}
 
 gopeed.events.onResolve(async (ctx) => {
+    const key = resolveCacheKey(ctx.req.url);
+    const owner = `${Date.now()}_${Math.random()}`;
+
+    for (let waited = 0; waited <= 55000; waited += 2000) {
+        const cache = readResolveCache(key);
+        if (cache?.res && Date.now() - cache.doneAt < 180000) {
+            gopeed.logger.info("复用 3 分钟内同链接解析结果");
+            ctx.res = cache.res;
+            return;
+        }
+        const lockFresh = cache?.lockAt && Date.now() - cache.lockAt < 120000;
+        if (!lockFresh) break;
+        if (waited === 0) gopeed.logger.info("同链接解析进行中，等待同一次结果");
+        await sleep(2000);
+    }
+
+    try {
+        gopeed.storage.set(key, JSON.stringify({ lockAt: Date.now(), owner }));
+    } catch (e) { /* 存储不可用则不加锁直接跑 */ }
+    await sleep(500);
+    const check = readResolveCache(key);
+    if (check?.owner && check.owner !== owner && !check.res) {
+        // 撞车时对方先占了锁，等它的结果
+        for (let waited = 0; waited <= 55000; waited += 2000) {
+            const cache = readResolveCache(key);
+            if (cache?.res && Date.now() - cache.doneAt < 180000) {
+                ctx.res = cache.res;
+                return;
+            }
+            if (!cache?.lockAt) break;
+            await sleep(2000);
+        }
+    }
+
+    try {
+        const res = await doResolve(ctx);
+        try {
+            gopeed.storage.set(key, JSON.stringify({ doneAt: Date.now(), res }));
+        } catch (e) { /* 缓存失败不影响结果 */ }
+        return res;
+    } catch (e) {
+        const cache = readResolveCache(key);
+        if (cache?.owner === owner) {
+            try { gopeed.storage.set(key, JSON.stringify({})); } catch (err) { /* ignore */ }
+        }
+        throw e;
+    }
+});
+
+async function doResolve(ctx) {
     try {
         gopeed.logger.info("=== 夸克网盘解析开始 ===");
 
@@ -581,7 +652,8 @@ gopeed.events.onResolve(async (ctx) => {
         gopeed.logger.error(`致命错误: ${error.message}`);
         throw new MessageError(error.message);
     }
-});
+    return ctx.res;
+}
 
 // onStart 事件
 
