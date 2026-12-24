@@ -4,7 +4,7 @@
   "title": "夸克网盘下载",
   "description": "支持夸克网盘链接解析下载，推荐连接数设置为256",
   "icon": "icon.png",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "homepage": "https://github.com/muyan556/gopeed-extension-quark",
   "repository": {
     "url": "https://github.com/muyan556/gopeed-extension-quark"

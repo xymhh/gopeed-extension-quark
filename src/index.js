@@ -1,6 +1,6 @@
 /**
  * Gopeed 夸克网盘解析扩展
- * @version 1.0.6
+ * @version 1.0.7
  * @author muyan556
  */
 
@@ -12,7 +12,27 @@ const DRIVE_BASE_URL = "https://drive-pc.quark.cn";
 const MAX_RETRY = 3;
 const RETRY_DELAY = 1500;
 const PAGE_SIZE = 100;
+// 转存接口单批回传的 save_as_top_fids 上限为 100：206 个文件一批转存
+// 实际全存进了网盘，却只回 100 个 fid，导致只解析出 100 个直链、其余
+// 106 个成孤儿堆在转存文件夹。每批最多 100 个（Gopeed 解析上下文只有
+// 60 秒，批数太多串行跑不完，批次之间还要并行，见 processSmartChunks）。
+const MAX_SAVE_BATCH_FILES = 100;
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// 限并发 map，保持结果顺序。Gopeed 解析上下文只有 60 秒，扫描和转存
+// 串行跑大分享必超时，必须并行。
+async function mapLimit(items, limit, fn) {
+    const results = new Array(items.length);
+    let next = 0;
+    async function worker() {
+        while (next < items.length) {
+            const i = next++;
+            results[i] = await fn(items[i], i);
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return results;
+}
 
 // 工具函数
 
@@ -169,45 +189,55 @@ function extractDetailPayload(response) {
 
 async function apiGetDetail(pwdId, stoken, pdirFid = '0', page = 1) {
     const rootFid = pdirFid || '0';
-    const params = new URLSearchParams({
-        pr: 'ucpro',
-        fr: 'pc',
-        pwd_id: pwdId,
-        stoken,
-        pdir_fid: rootFid,
-        _page: String(page),
-        _size: String(PAGE_SIZE),
-        _sort: 'file_type:asc,updated_at:desc',
-        __dt: String(Date.now()),
-    });
-    const res = await requestApi(`${API_BASE_URL}/1/clouddrive/share/sharepage/detail?${params}`, 'GET');
+    // 不要用 URLSearchParams 拼这个 URL：1.0.6 改成它之后在 Gopeed
+    // 运行时里扫描阶段稳定 HTTP 400（stoken 含 +/=，编码后被服务端拒），
+    // 模板字符串 + encodeURIComponent 是真机验证过的写法。
+    const url = `${API_BASE_URL}/1/clouddrive/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=${pwdId}&stoken=${encodeURIComponent(stoken)}&pdir_fid=${rootFid}&_page=${page}&_size=${PAGE_SIZE}&_sort=file_type:asc,updated_at:desc&__dt=${Date.now()}`;
+    const res = await requestApi(url, 'GET');
     if (res.code !== 0) throw new Error(`获取文件列表失败: ${res.message || res.msg || res.code}`);
     const payload = extractDetailPayload(res);
     const metadata = payload.metadata || {};
     const list = payload.list || [];
-    const count = Number(payload.count ?? metadata._count ?? metadata.count ?? list.length);
-    const total = Number(payload.total ?? metadata._total ?? metadata.total ?? list.length);
-    return { list, _count: Number.isFinite(count) ? count : list.length, _total: Number.isFinite(total) ? total : list.length };
+    // metadata._total/_count 只作参考，不作分页终止依据；缺失时保持
+    // 0（未知），绝不能兜底成本页条数，否则满页时会被误判为“已取完”。
+    const count = Number(payload.count ?? metadata._count ?? metadata.count ?? 0);
+    const total = Number(payload.total ?? metadata._total ?? metadata.total ?? 0);
+    return { list, _count: Number.isFinite(count) ? count : 0, _total: Number.isFinite(total) ? total : 0 };
 }
 
-async function apiGetAllDetail(pwdId, stoken, pdirFid = '0') {
-    let allFiles = [];
-    let page = 1;
+// 分页收集：是否还有下一页只看本页是否满页，不信 _total/_count。
+// 满页就继续翻，直到短页/空页；整页都是已见 fid 时判定接口忽略了
+// _page 参数，停下防死循环。总条数恰为页大小整数倍时多请求一页空页。
+async function collectPagedDetail(fetchPage, pageSize = PAGE_SIZE) {
+    const allFiles = [];
+    const seenFids = new Set();
     let expectedTotal = 0;
-    const rootFid = pdirFid || '0';
 
-    while (true) {
-        const result = await apiGetDetail(pwdId, stoken, rootFid, page);
-        allFiles = allFiles.concat(result.list);
-        expectedTotal = Math.max(expectedTotal, result._total || 0);
-        const hasNextPage = result.list.length >= PAGE_SIZE && (expectedTotal === 0 || allFiles.length < expectedTotal);
-        if (!hasNextPage) break;
-        page++;
+    for (let page = 1; ; page++) {
         if (page > 1000) throw new Error('分享文件列表分页超过安全上限');
-        gopeed.logger.debug(`正在获取第 ${page} 页...`);
+        const result = await fetchPage(page);
+        const list = result.list || [];
+        expectedTotal = Math.max(expectedTotal, result._total || 0);
+
+        let newCount = 0;
+        for (const item of list) {
+            const fid = item?.fid;
+            if (fid && seenFids.has(fid)) continue;
+            if (fid) seenFids.add(fid);
+            allFiles.push(item);
+            newCount++;
+        }
+
+        if (list.length < pageSize || newCount === 0) break;
+        gopeed.logger.debug(`正在获取第 ${page + 1} 页...`);
     }
 
     return { list: allFiles, total: expectedTotal };
+}
+
+async function apiGetAllDetail(pwdId, stoken, pdirFid = '0') {
+    const rootFid = pdirFid || '0';
+    return collectPagedDetail((page) => apiGetDetail(pwdId, stoken, rootFid, page));
 }
 
 async function apiSaveFile(pwdId, stoken, fidList, fidTokenList) {
@@ -256,19 +286,17 @@ async function apiPollTask(taskId, fileCount = 1) {
 async function apiGetDownloadLink(fids) {
     if (!fids || fids.length === 0) return [];
     const BATCH_SIZE = 50;
-    let allLinks = [];
+    const chunks = [];
+    for (let i = 0; i < fids.length; i += BATCH_SIZE) chunks.push(fids.slice(i, i + BATCH_SIZE));
 
-    for (let i = 0; i < fids.length; i += BATCH_SIZE) {
-        const chunk = fids.slice(i, i + BATCH_SIZE);
+    const parts = await mapLimit(chunks, 3, async (chunk) => {
         const url = `${DRIVE_BASE_URL}/1/clouddrive/file/download?pr=ucpro&fr=pc`;
         const res = await requestApi(url, 'POST', { fids: chunk });
         if (res.code === 23018) throw new Error('触发夸克限制(23018)，账号可能被风控');
         if (res.code !== 0) throw new Error(`获取直链失败: ${res.message}`);
-        if (Array.isArray(res.data)) {
-            allLinks = allLinks.concat(res.data);
-        }
-    }
-    return allLinks;
+        return Array.isArray(res.data) ? res.data : [];
+    });
+    return parts.reduce((all, part) => all.concat(part), []);
 }
 
 
@@ -290,17 +318,34 @@ async function getSaveFolderFid() {
     return _saveFolderFid;
 }
 
+// 只删进回收站。清回收站很慢（列表+删除各一次请求），默认攒到全部
+// 批次结束统一清一次，见 apiClearRecycle。
 async function apiDeleteFile(fids) {
     const url = `${DRIVE_BASE_URL}/1/clouddrive/file/delete?pr=ucpro&fr=pc`;
     try {
         await requestApi(url, 'POST', { action_type: 2, filelist: fids, exclude_fids: [] });
-        try {
-            const rec = await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/recycle/list?pr=ucpro&fr=pc&_page=1&_size=200`, 'GET');
-            const ids = (rec.data?.list || []).filter(i => fids.includes(i.fid)).map(i => i.record_id);
-            if (ids.length) await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/recycle/remove?pr=ucpro&fr=pc`, 'POST', { record_list: ids, select_mode: 2 });
-        } catch (e) { gopeed.logger.warn(`回收站清理失败 (忽略): ${e.message}`); }
     } catch (e) {
         gopeed.logger.warn(`清理失败 (忽略): ${e.message}`);
+    }
+}
+
+async function apiClearRecycle(fids) {
+    if (!fids || fids.length === 0) return;
+    const wanted = new Set(fids);
+    try {
+        const ids = [];
+        for (let page = 1; page <= 5 && ids.length < wanted.size; page++) {
+            const rec = await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/recycle/list?pr=ucpro&fr=pc&_page=${page}&_size=200`, 'GET');
+            const list = rec.data?.list || [];
+            for (const item of list) if (wanted.has(item.fid)) ids.push(item.record_id);
+            if (list.length < 200) break;
+        }
+        for (let i = 0; i < ids.length; i += 50) {
+            await requestApi(`${DRIVE_BASE_URL}/1/clouddrive/file/recycle/remove?pr=ucpro&fr=pc`, 'POST', { record_list: ids.slice(i, i + 50), select_mode: 2 });
+        }
+        if (ids.length) gopeed.logger.info(`[清理] 回收站已清 ${ids.length} 个文件`);
+    } catch (e) {
+        gopeed.logger.warn(`回收站清理失败 (忽略): ${e.message}`);
     }
 }
 
@@ -321,26 +366,20 @@ async function apiGetCapacity() {
 
 async function getAllFiles(pwdId, stoken, pdirFid = '0', parentPath = '', maxCount = 0, currentCount = { value: 0 }) {
     const detail = await apiGetAllDetail(pwdId, stoken, pdirFid);
-    let allFiles = [];
 
-    for (const item of (detail.list || [])) {
-        if (maxCount > 0 && currentCount.value >= maxCount) {
-            gopeed.logger.info(`已达到最大文件数量限制 (${maxCount})，停止扫描`);
-            break;
-        }
-
+    // 子目录并行扫描（限并发 5）：串行扫 11 个目录要 30 多秒，
+    // 加上转存必超 Gopeed 解析的 60 秒上下文。
+    const parts = await mapLimit(detail.list || [], 5, async (item) => {
+        if (maxCount > 0 && currentCount.value >= maxCount) return [];
         const currentPath = parentPath ? `${parentPath}/${item.file_name}` : item.file_name;
-        
         if (item.dir) {
             gopeed.logger.debug(`扫描文件夹: ${currentPath}`);
-            const subFiles = await getAllFiles(pwdId, stoken, item.fid, currentPath, maxCount, currentCount);
-            allFiles = allFiles.concat(subFiles);
-        } else {
-            allFiles.push({ ...item, path: parentPath });
-            currentCount.value++;
+            return getAllFiles(pwdId, stoken, item.fid, currentPath, maxCount, currentCount);
         }
-    }
-    return allFiles;
+        currentCount.value++;
+        return [{ ...item, path: parentPath }];
+    });
+    return parts.reduce((all, part) => all.concat(part), []);
 }
 
 async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shouldDelete) {
@@ -374,7 +413,7 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
             skippedCount++;
             continue;
         }
-        if (currentChunkSize + file.size > maxChunkSize && currentChunk.length > 0) {
+        if ((currentChunkSize + file.size > maxChunkSize || currentChunk.length >= MAX_SAVE_BATCH_FILES) && currentChunk.length > 0) {
             chunks.push(currentChunk);
             currentChunk = [];
             currentChunkSize = 0;
@@ -385,10 +424,16 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
     }
     if (currentChunk.length > 0) chunks.push(currentChunk);
 
-    gopeed.logger.info(`[策略] 共提交 ${allFiles.length - skippedCount} 个文件，切割为 ${chunks.length} 批次轮转。边存边删模式: ${shouldDelete ? '已开启' : '未开启'}`);
+    // 空间装得下全部文件时批次可并行、回收站最后统一清；装不下靠
+    // 边存边删轮转时必须串行且逐批清回收站真正释放空间。
+    const rotateForSpace = shouldDelete && availableSpace !== -1 && totalAccumulatedSize > maxChunkSize;
+    const batchConcurrency = rotateForSpace ? 1 : 3;
+    gopeed.logger.info(`[策略] 共提交 ${allFiles.length - skippedCount} 个文件，切割为 ${chunks.length} 批次，并发 ${batchConcurrency}。边存边删模式: ${shouldDelete ? '已开启' : '未开启'}`);
 
-    for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
+    await getSaveFolderFid();
+    const pendingRecycle = [];
+
+    await mapLimit(chunks, batchConcurrency, async (chunk, i) => {
         gopeed.logger.info(`[进度] 正在处理第 ${i + 1}/${chunks.length} 批次 (包含 ${chunk.length} 个文件)...`);
 
         const fids = chunk.map(f => f.fid);
@@ -399,6 +444,9 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
             const savedFids = (saveRes.savedFids && saveRes.savedFids.length > 0)
                 ? saveRes.savedFids
                 : await apiPollTask(saveRes.taskId, chunk.length);
+            if (savedFids.length < chunk.length) {
+                gopeed.logger.warn(`[警告] 第 ${i + 1} 批转存 ${chunk.length} 个只回 ${savedFids.length} 个 fid，可能触发接口上限，未回文件会留在转存文件夹`);
+            }
 
             if (savedFids.length > 0) {
                 const downloadData = await apiGetDownloadLink(savedFids);
@@ -428,12 +476,19 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
                 if (shouldDelete) {
                     gopeed.logger.info(`[清理] 正在释放第 ${i + 1} 批次占据的网盘空间...`);
                     await apiDeleteFile(savedFids);
+                    if (rotateForSpace) {
+                        await apiClearRecycle(savedFids);
+                    } else {
+                        pendingRecycle.push(...savedFids);
+                    }
                 }
             }
         } catch (e) {
             gopeed.logger.error(`[警告] 第 ${i + 1} 批转存失败跳过: ${e.message}`);
         }
-    }
+    });
+
+    if (pendingRecycle.length > 0) await apiClearRecycle(pendingRecycle);
 
     return { finalParsedFiles, skippedCount };
 }
@@ -574,4 +629,4 @@ async function checkLinkExpire(url, headers = {}) {
     return true;
 }
 
-export { extractDetailPayload };
+export { extractDetailPayload, collectPagedDetail, mapLimit };
