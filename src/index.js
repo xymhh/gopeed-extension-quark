@@ -1,6 +1,6 @@
 /**
  * Gopeed 夸克网盘解析扩展
- * @version 1.0.4
+ * @version 1.0.6
  * @author muyan556
  */
 
@@ -141,32 +141,73 @@ async function apiGetToken(pwdId, passcode) {
     return res.data;
 }
 
-async function apiGetDetail(pwdId, stoken, pdirFid = '', page = 1) {
-    const url = `${API_BASE_URL}/1/clouddrive/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=${pwdId}&stoken=${encodeURIComponent(stoken)}&pdir_fid=${pdirFid}&_page=${page}&_size=${PAGE_SIZE}&_sort=file_type:asc,updated_at:desc&__dt=${Date.now()}`;
-    const res = await requestApi(url, 'GET');
-    if (res.code !== 0) throw new Error(`获取文件列表失败: ${res.message}`);
-    return {
-        list: res.data?.list || [],
-        _count: res.metadata?._count || 0,
-        _total: res.metadata?._total || 0
-    };
+function extractDetailPayload(response) {
+    // Quark has returned both {data:{list}} and {data:{data:{list}}}
+    // during API migrations. Keep the parser independent of that envelope.
+    const candidates = [
+        response?.data,
+        response?.data?.data,
+        response?.data?.res,
+        response?.res,
+        response,
+    ];
+    for (const candidate of candidates) {
+        if (Array.isArray(candidate)) return { list: candidate, metadata: response?.metadata || {} };
+        if (!candidate || typeof candidate !== 'object') continue;
+        const list = candidate.list || candidate.items || candidate.files;
+        if (Array.isArray(list)) {
+            return {
+                list,
+                metadata: candidate.metadata || response?.metadata || {},
+                count: candidate.count,
+                total: candidate.total,
+            };
+        }
+    }
+    return { list: [], metadata: response?.metadata || {} };
 }
 
-async function apiGetAllDetail(pwdId, stoken, pdirFid = '') {
+async function apiGetDetail(pwdId, stoken, pdirFid = '0', page = 1) {
+    const rootFid = pdirFid || '0';
+    const params = new URLSearchParams({
+        pr: 'ucpro',
+        fr: 'pc',
+        pwd_id: pwdId,
+        stoken,
+        pdir_fid: rootFid,
+        _page: String(page),
+        _size: String(PAGE_SIZE),
+        _sort: 'file_type:asc,updated_at:desc',
+        __dt: String(Date.now()),
+    });
+    const res = await requestApi(`${API_BASE_URL}/1/clouddrive/share/sharepage/detail?${params}`, 'GET');
+    if (res.code !== 0) throw new Error(`获取文件列表失败: ${res.message || res.msg || res.code}`);
+    const payload = extractDetailPayload(res);
+    const metadata = payload.metadata || {};
+    const list = payload.list || [];
+    const count = Number(payload.count ?? metadata._count ?? metadata.count ?? list.length);
+    const total = Number(payload.total ?? metadata._total ?? metadata.total ?? list.length);
+    return { list, _count: Number.isFinite(count) ? count : list.length, _total: Number.isFinite(total) ? total : list.length };
+}
+
+async function apiGetAllDetail(pwdId, stoken, pdirFid = '0') {
     let allFiles = [];
     let page = 1;
-    
+    let expectedTotal = 0;
+    const rootFid = pdirFid || '0';
+
     while (true) {
-        const result = await apiGetDetail(pwdId, stoken, pdirFid, page);
+        const result = await apiGetDetail(pwdId, stoken, rootFid, page);
         allFiles = allFiles.concat(result.list);
-        
-        if (result._count < PAGE_SIZE) break;
-        
+        expectedTotal = Math.max(expectedTotal, result._total || 0);
+        const hasNextPage = result.list.length >= PAGE_SIZE && (expectedTotal === 0 || allFiles.length < expectedTotal);
+        if (!hasNextPage) break;
         page++;
+        if (page > 1000) throw new Error('分享文件列表分页超过安全上限');
         gopeed.logger.debug(`正在获取第 ${page} 页...`);
     }
-    
-    return { list: allFiles };
+
+    return { list: allFiles, total: expectedTotal };
 }
 
 async function apiSaveFile(pwdId, stoken, fidList, fidTokenList) {
@@ -278,7 +319,7 @@ async function apiGetCapacity() {
 
 // 业务逻辑
 
-async function getAllFiles(pwdId, stoken, pdirFid = '', parentPath = '', maxCount = 0, currentCount = { value: 0 }) {
+async function getAllFiles(pwdId, stoken, pdirFid = '0', parentPath = '', maxCount = 0, currentCount = { value: 0 }) {
     const detail = await apiGetAllDetail(pwdId, stoken, pdirFid);
     let allFiles = [];
 
@@ -532,3 +573,5 @@ async function checkLinkExpire(url, headers = {}) {
     }
     return true;
 }
+
+export { extractDetailPayload };
